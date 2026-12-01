@@ -104,6 +104,42 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 
 	err = common.Unmarshal(responseBody, &errResponse)
 	if err != nil {
+		// Some upstreams frame a failure as an SSE message ("data: {...}") even
+		// when the request was not a stream. Unwrap such a payload so the
+		// upstream message reaches the client and the error log instead of
+		// collapsing into a generic status-code error. Plain JSON bodies parsed
+		// above never reach this path, and a payload that carries no usable
+		// error keeps the generic message.
+		for line := range strings.SplitSeq(responseBodyText, "\n") {
+			data, ok := strings.CutPrefix(strings.TrimSpace(line), "data:")
+			if !ok {
+				continue
+			}
+			trimmed := strings.TrimSpace(data)
+			if !strings.HasPrefix(trimmed, "{") {
+				continue
+			}
+			var candidate dto.GeneralErrorResponse
+			if common.Unmarshal([]byte(trimmed), &candidate) != nil {
+				continue
+			}
+			// Accept an SSE frame only when it actually carries an error. A
+			// normal response chunk reuses the same framing on this path (the
+			// body failed to parse because several frames were concatenated),
+			// and a chunk must not overwrite the generic status-code message.
+			usable := candidate.TryToOpenAIError() != nil
+			if !usable && len(candidate.Error) == 0 {
+				usable = candidate.ToMessage() != ""
+			}
+			if !usable {
+				continue
+			}
+			errResponse = candidate
+			err = nil
+			break
+		}
+	}
+	if err != nil {
 		if showBodyWhenFail {
 			newApiErr.Err = buildErrWithBody("")
 		} else {

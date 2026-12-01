@@ -121,6 +121,22 @@ func TestRelayErrorHandlerKeepsOpenAIErrorMessage(t *testing.T) {
 	require.Equal(t, message, newAPIError.Error())
 }
 
+func TestRelayErrorHandlerUnwrapsSSEErrorMessage(t *testing.T) {
+	message := "Input text data may contain inappropriate content."
+	body := `data: {"error":{"code":"data_inspection_failed","param":null,"message":"` + message + `","type":"data_inspection_failed"},"id":"chatcmpl-36015c0a"}` + "\n\n"
+	resp := &http.Response{
+		StatusCode: http.StatusBadRequest,
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+
+	newAPIError := RelayErrorHandler(context.Background(), resp, false)
+
+	require.NotNil(t, newAPIError)
+	require.Equal(t, message, newAPIError.Error())
+	require.Equal(t, types.ErrorCode("data_inspection_failed"), newAPIError.GetErrorCode())
+	require.Equal(t, http.StatusBadRequest, newAPIError.StatusCode)
+}
+
 func TestRelayErrorHandlerKeepsInvalidJSONBodyInDebugLog(t *testing.T) {
 	withDebugEnabled(t, true)
 
