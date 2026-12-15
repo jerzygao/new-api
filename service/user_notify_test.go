@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -188,4 +189,97 @@ func TestChannelNoticesFollowEachAdministratorsSwitch(t *testing.T) {
 			"channel_test 通道测试完成",
 		},
 	}, received)
+}
+
+// With INTERNAL_ALARM_NOTIFY_URL set, every channel notice also goes to the
+// internal alarm endpoint as a form post titled "AI 网关通知" with the zh-CN
+// content and a timestamp line, regardless of administrators' personal
+// switches. The per-type notification limit applies, a "fail" body is an
+// error, and an empty URL disables the hook.
+func TestInternalChannelAlarmPostsChineseForm(t *testing.T) {
+	previousDB := model.DB
+	previousCache, previousRedis := common.MemoryCacheEnabled, common.RedisEnabled
+	previousNotifyLimit, previousLimitDuration := constant.NotifyLimitCount, constant.NotificationLimitDurationMinute
+	previousClient, previousWorker := httpClient, system_setting.WorkerUrl
+	previousAlarmURL := internalAlarmNotifyURL
+	fetch := system_setting.GetFetchSetting()
+	previousFetch := *fetch
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.MemoryCacheEnabled, common.RedisEnabled = previousCache, previousRedis
+		constant.NotifyLimitCount, constant.NotificationLimitDurationMinute = previousNotifyLimit, previousLimitDuration
+		httpClient, system_setting.WorkerUrl = previousClient, previousWorker
+		internalAlarmNotifyURL = previousAlarmURL
+		*fetch = previousFetch
+	})
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.User{}))
+	model.DB = database
+	common.MemoryCacheEnabled, common.RedisEnabled = false, false
+	constant.NotifyLimitCount, constant.NotificationLimitDurationMinute = 100, 10
+
+	var mutex sync.Mutex
+	var forms []url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.NoError(t, r.ParseForm())
+		mutex.Lock()
+		forms = append(forms, r.PostForm)
+		mutex.Unlock()
+		if r.URL.Path == "/fail" {
+			fmt.Fprint(w, "fail")
+			return
+		}
+		fmt.Fprint(w, "success")
+	}))
+	t.Cleanup(server.Close)
+	httpClient, system_setting.WorkerUrl = server.Client(), ""
+	fetch.EnableSSRFProtection = false
+	internalAlarmNotifyURL = server.URL
+
+	off := false
+	setting, err := common.Marshal(dto.UserSetting{ChannelNotifyEnabled: &off})
+	require.NoError(t, err)
+	require.NoError(t, database.Create(&model.User{Username: "root-off", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Setting: string(setting), AffCode: "root-off"}).Error)
+	channel := &model.Channel{Name: "alarm-review", Key: "fixture-key", Type: 1, Status: common.ChannelStatusEnabled, Group: "default", Models: "test-model"}
+	require.NoError(t, channel.Insert())
+
+	DisableChannel(types.ChannelError{ChannelId: channel.Id, ChannelName: channel.Name, AutoBan: true}, "upstream failed")
+	EnableChannel(channel.Id, "", channel.Name)
+
+	mutex.Lock()
+	require.Len(t, forms, 2)
+	assert.Equal(t, "AI 网关通知", forms[0].Get("title"))
+	assert.Equal(t, "AI 网关通知", forms[1].Get("title"))
+	assert.Regexp(t, fmt.Sprintf(`^通道「alarm-review」（#%d）已被禁用，原因：upstream failed\n时间: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$`, channel.Id), forms[0].Get("content"))
+	assert.Regexp(t, fmt.Sprintf(`^通道「alarm-review」（#%d）已被启用\n时间: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$`, channel.Id), forms[1].Get("content"))
+	mutex.Unlock()
+
+	// The enabled-type notice already used one slot; a limit of one blocks the
+	// next notice of the same type.
+	constant.NotifyLimitCount = 1
+	NotifyChannelWatchers(formatNotifyType(channel.Id, common.ChannelStatusEnabled), func(lang string) (string, string) {
+		return i18n.Translate(lang, i18n.MsgChannelNotifyEnabledSubject, map[string]any{"Name": channel.Name, "Id": channel.Id}),
+			i18n.Translate(lang, i18n.MsgChannelNotifyEnabledContent, map[string]any{"Name": channel.Name, "Id": channel.Id})
+	})
+	mutex.Lock()
+	assert.Len(t, forms, 2)
+	mutex.Unlock()
+
+	internalAlarmNotifyURL = server.URL + "/fail"
+	err = sendInternalChannelAlarm("alarm_fail_probe", func(lang string) (string, string) {
+		return i18n.Translate(lang, i18n.MsgChannelNotifyEnabledSubject, map[string]any{"Name": channel.Name, "Id": channel.Id}),
+			i18n.Translate(lang, i18n.MsgChannelNotifyEnabledContent, map[string]any{"Name": channel.Name, "Id": channel.Id})
+	})
+	assert.ErrorContains(t, err, "fail")
+
+	internalAlarmNotifyURL = ""
+	require.NoError(t, sendInternalChannelAlarm("alarm_disabled_probe", func(lang string) (string, string) { return "", "" }))
+	mutex.Lock()
+	assert.Len(t, forms, 3)
+	mutex.Unlock()
 }

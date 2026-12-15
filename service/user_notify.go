@@ -20,6 +20,9 @@ import (
 // and other administrators do not. render builds the subject and content in
 // the recipient's saved language; an empty language means DEFAULT_LANGUAGE.
 func NotifyChannelWatchers(notifyType string, render func(lang string) (subject string, content string)) {
+	if err := sendInternalChannelAlarm(notifyType, render); err != nil {
+		common.SysLog(common.LogText("failed to send internal channel alarm: %s", err.Error()))
+	}
 	notifyAdmins(notifyType, func(role int, setting dto.UserSetting) bool {
 		if setting.ChannelNotifyEnabled != nil {
 			return *setting.ChannelNotifyEnabled
